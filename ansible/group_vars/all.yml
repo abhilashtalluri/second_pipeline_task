@@ -1,0 +1,22 @@
+---
+# Application repository settings
+app_name: "fullstackapp"
+app_repo_url: "https://github.com/abhilashtalluri/fullstackapp.git"
+app_repo_branch: "main"
+app_dir: "/opt/fullstackapp"
+app_port: 3000
+app_user: "nodeapp"
+
+# Environment variables for Next.js app
+# Override via: ansible-playbook site.yml -e "token_secret=your_secret" or TOKEN_SECRET env var
+token_secret: "{{ lookup('env', 'TOKEN_SECRET') | default('change-this-to-a-strong-random-secret', true) }}"
+extra_allowed_origins: []
+
+# MongoDB settings
+mongo_version: "8.0.6"
+mongo_port: 27017
+mongo_db_name: "fullstackapp"
+mongo_install_dir: "/opt/mongodb"
+mongo_data_dir: "/var/lib/mongo"
+mongo_log_dir: "/var/log/mongodb"
+mongo_user: "mongodb"

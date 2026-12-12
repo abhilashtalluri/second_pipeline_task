@@ -1,0 +1,59 @@
+name: "1. Create Infrastructure Only"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-apply:
+    name: Create AWS Infrastructure
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Check AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+
+      - name: Publish Infrastructure Outputs
+        run: |
+          {
+            echo "## Infrastructure Created"
+            echo ""
+            echo "- **VPC ID:** \`$(terraform output -raw default_vpc_id)\`"
+            echo "- **Public Subnet ID:** \`$(terraform output -raw public_subnet_id)\`"
+            echo "- **Private Subnet ID:** \`$(terraform output -raw private_subnet_id)\`"
+            echo "- **Web Server Public IP:** \`$(terraform output -raw application_public_ip)\`"
+            echo "- **DB Server Private IP:** \`$(terraform output -raw mongodb_private_ip)\`"
+          } >> "$GITHUB_STEP_SUMMARY"

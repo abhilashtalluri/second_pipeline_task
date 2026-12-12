@@ -1,0 +1,270 @@
+---
+- name: Deploy Next.js fullstackapp and Nginx on public web server
+  hosts: web
+  become: true
+
+  vars:
+    db_host_name: "{{ groups['db'][0] }}"
+    effective_mongo_uri: >-
+      {{
+        mongo_uri
+        | default(hostvars[db_host_name]['mongo_uri'] | default(''), true)
+        | default('mongodb://' ~ hostvars[db_host_name]['ansible_host'] ~ ':' ~ mongo_port ~ '/' ~ mongo_db_name, true)
+      }}
+    web_public_ip: "{{ ansible_host }}"
+    effective_allowed_origins: >-
+      {{
+        (
+          [
+            'http://' ~ web_public_ip,
+            'http://' ~ web_public_ip ~ ':' ~ app_port,
+            'http://localhost:' ~ app_port
+          ]
+          + (extra_allowed_origins | default([]))
+        )
+        | unique
+        | join(',')
+      }}
+
+  tasks:
+    - name: Validate MONGO_URI was resolved
+      ansible.builtin.assert:
+        that:
+          - effective_mongo_uri | length > 0
+          - effective_mongo_uri is match('^mongodb(\+srv)?://')
+        fail_msg: "MONGO_URI could not be resolved from db host or variable."
+
+    - name: Install base packages and Nginx (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - git
+          - gnupg
+          - nginx
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+
+    - name: Check installed Node.js version
+      ansible.builtin.command: node -v
+      register: node_version_check
+      failed_when: false
+      changed_when: false
+
+    - name: Setup NodeSource Node.js 20 repository (Debian/Ubuntu)
+      ansible.builtin.shell: |
+        curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+      args:
+        executable: /bin/bash
+      when:
+        - ansible_os_family == "Debian"
+        - node_version_check.rc != 0 or not (node_version_check.stdout is match('^v20\.'))
+
+    - name: Install Node.js 20 (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name: nodejs
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+
+    - name: Install base packages and Nginx (RedHat/Amazon Linux)
+      ansible.builtin.dnf:
+        name:
+          - git
+          - nginx
+          - tar
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Setup NodeSource Node.js 20 repository (RedHat/Amazon Linux)
+      ansible.builtin.shell: |
+        curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+      args:
+        executable: /bin/bash
+      when:
+        - ansible_os_family == "RedHat"
+        - node_version_check.rc != 0 or not (node_version_check.stdout is match('^v20\.'))
+
+    - name: Install Node.js 20 (RedHat/Amazon Linux)
+      ansible.builtin.dnf:
+        name: nodejs
+        state: present
+      when: ansible_os_family == "RedHat"
+
+    - name: Ensure application system group exists
+      ansible.builtin.group:
+        name: "{{ app_user }}"
+        system: true
+        state: present
+
+    - name: Ensure application system user exists
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        group: "{{ app_user }}"
+        system: true
+        shell: /bin/bash
+        home: "{{ app_dir }}"
+        create_home: false
+        state: present
+
+    - name: Ensure application directory exists
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0755"
+
+    - name: Clone fullstackapp repository
+      ansible.builtin.git:
+        repo: "{{ app_repo_url }}"
+        dest: "{{ app_dir }}"
+        version: "{{ app_repo_branch }}"
+        force: true
+      become_user: "{{ app_user }}"
+      register: git_clone
+      notify: Restart fullstackapp
+
+    - name: Write .env configuration for Next.js application
+      ansible.builtin.template:
+        src: ../templates/env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0600"
+      no_log: true
+      register: env_file
+      notify: Restart fullstackapp
+
+    - name: Check if node_modules exists
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/node_modules"
+      register: node_modules_dir
+
+    - name: Install Node.js dependencies
+      ansible.builtin.command: npm ci
+      args:
+        chdir: "{{ app_dir }}"
+      become_user: "{{ app_user }}"
+      when: git_clone.changed or not node_modules_dir.stat.exists
+      notify: Restart fullstackapp
+
+    - name: Check if .next build directory exists
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.next"
+      register: next_build_dir
+
+    - name: Build Next.js application
+      ansible.builtin.command: npm run build
+      args:
+        chdir: "{{ app_dir }}"
+      become_user: "{{ app_user }}"
+      environment:
+        NODE_ENV: production
+        MONGO_URI: "{{ effective_mongo_uri }}"
+        ALLOWED_ORIGINS: "{{ effective_allowed_origins }}"
+        Token_SECRET: "{{ token_secret }}"
+      when: git_clone.changed or env_file.changed or not next_build_dir.stat.exists
+      notify: Restart fullstackapp
+
+    - name: Deploy systemd service for fullstackapp
+      ansible.builtin.template:
+        src: ../templates/fullstackapp.service.j2
+        dest: /etc/systemd/system/fullstackapp.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart fullstackapp
+
+    - name: Configure Nginx reverse proxy (Debian/Ubuntu)
+      ansible.builtin.template:
+        src: ../templates/nginx-fullstackapp.conf.j2
+        dest: /etc/nginx/sites-available/fullstackapp
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_os_family == "Debian"
+      notify: Reload nginx
+
+    - name: Enable Nginx fullstackapp site (Debian/Ubuntu)
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/fullstackapp
+        dest: /etc/nginx/sites-enabled/fullstackapp
+        state: link
+      when: ansible_os_family == "Debian"
+      notify: Reload nginx
+
+    - name: Remove default Nginx site (Debian/Ubuntu)
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      when: ansible_os_family == "Debian"
+      notify: Reload nginx
+
+    - name: Configure Nginx reverse proxy (RedHat/Amazon Linux)
+      ansible.builtin.template:
+        src: ../templates/nginx-fullstackapp.conf.j2
+        dest: /etc/nginx/conf.d/fullstackapp.conf
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_os_family == "RedHat"
+      notify: Reload nginx
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Flush handlers before health checks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure fullstackapp and nginx services are enabled and running
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop:
+        - fullstackapp
+        - nginx
+
+    - name: Wait for Next.js application on port {{ app_port }}
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ app_port }}"
+        timeout: 60
+
+    - name: Verify database connectivity through /api/checkdbhealth
+      ansible.builtin.uri:
+        url: "http://127.0.0.1/api/checkdbhealth"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: health_check
+      retries: 5
+      delay: 3
+      until: health_check.status == 200
+
+    - name: Show deployment status
+      ansible.builtin.debug:
+        msg:
+          - "Application URL: http://{{ web_public_ip }}"
+          - "Health check response: {{ health_check.json | default(health_check.content) }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart fullstackapp
+      ansible.builtin.systemd:
+        name: fullstackapp
+        state: restarted
+
+    - name: Reload nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded

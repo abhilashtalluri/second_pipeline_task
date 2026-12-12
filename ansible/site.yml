@@ -1,0 +1,6 @@
+---
+- name: Provision MongoDB on private DB server and extract connection string
+  ansible.builtin.import_playbook: playbooks/db.yml
+
+- name: Deploy Next.js fullstackapp on public web server with MONGO_URI
+  ansible.builtin.import_playbook: playbooks/web.yml

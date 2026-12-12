@@ -1,0 +1,180 @@
+name: "3. Full Deploy (Infra + MongoDB + Next.js App)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ssh_user:
+        description: "SSH username for EC2 AMI (ubuntu for Ubuntu, ec2-user for Amazon Linux)"
+        required: true
+        default: "ubuntu"
+        type: choice
+        options:
+          - ubuntu
+          - ec2-user
+
+permissions:
+  contents: read
+
+jobs:
+  infra:
+    name: Provision AWS Infrastructure
+    runs-on: ubuntu-latest
+    outputs:
+      web_public_ip: ${{ steps.tf_outputs.outputs.web_public_ip }}
+      db_private_ip: ${{ steps.tf_outputs.outputs.db_private_ip }}
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+
+      - name: Export Terraform Outputs
+        id: tf_outputs
+        run: |
+          echo "web_public_ip=$(terraform output -raw application_public_ip)" >> "$GITHUB_OUTPUT"
+          echo "db_private_ip=$(terraform output -raw mongodb_private_ip)" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy MongoDB and Fullstack App
+    needs: infra
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Ansible
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ansible
+
+      - name: Setup SSH Private Key
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$EC2_SSH_PRIVATE_KEY" ]; then
+            echo "ERROR: EC2_SSH_PRIVATE_KEY secret is not set."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          cat > ~/.ssh/config <<EOF
+          Host *
+            IdentityFile ~/.ssh/ec2_key.pem
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Wait for Web Server SSH to be Ready
+        env:
+          WEB_IP: ${{ needs.infra.outputs.web_public_ip }}
+          SSH_USER: ${{ inputs.ssh_user }}
+        run: |
+          echo "Waiting for SSH on ${SSH_USER}@${WEB_IP}:22..."
+          for i in $(seq 1 30); do
+            if ssh -o BatchMode=yes -o ConnectTimeout=5 "${SSH_USER}@${WEB_IP}" true 2>/dev/null; then
+              echo "SSH is ready."
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Timed out waiting for SSH on ${WEB_IP}:22"
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - name: Generate Dynamic Ansible Inventory
+        env:
+          WEB_IP: ${{ needs.infra.outputs.web_public_ip }}
+          DB_IP: ${{ needs.infra.outputs.db_private_ip }}
+          SSH_USER: ${{ inputs.ssh_user }}
+        run: |
+          cat > /tmp/inventory.ini <<EOF
+          [web]
+          web-server ansible_host=${WEB_IP} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/ec2_key.pem ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+
+          [db]
+          db-server ansible_host=${DB_IP} ansible_user=${SSH_USER} ansible_ssh_private_key_file=~/.ssh/ec2_key.pem ansible_ssh_common_args='-o ProxyJump=${SSH_USER}@${WEB_IP} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+          EOF
+
+      - name: Run Ansible Playbook (MongoDB + Next.js App + Nginx)
+        working-directory: ansible
+        env:
+          TOKEN_SECRET: ${{ secrets.TOKEN_SECRET }}
+        run: |
+          ansible-playbook -i /tmp/inventory.ini site.yml
+
+      - name: Verify Application & Database Connectivity from Internet
+        env:
+          WEB_IP: ${{ needs.infra.outputs.web_public_ip }}
+        run: |
+          echo "Checking http://${WEB_IP}/api/checkdbhealth ..."
+          for i in $(seq 1 10); do
+            RESPONSE=$(curl -sS -w "\n%{http_code}" "http://${WEB_IP}/api/checkdbhealth" || true)
+            STATUS=$(echo "$RESPONSE" | tail -n1)
+            BODY=$(echo "$RESPONSE" | sed '$d')
+            echo "Attempt $i -> HTTP $STATUS: $BODY"
+            if [ "$STATUS" = "200" ]; then
+              break
+            fi
+            if [ "$i" -eq 10 ]; then
+              echo "DB health check failed after retries."
+              exit 1
+            fi
+            sleep 5
+          done
+
+          APP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "http://${WEB_IP}/")
+          echo "Home page HTTP status: $APP_STATUS"
+          if [ "$APP_STATUS" -ge 500 ]; then
+            echo "Home page returned server error ($APP_STATUS)."
+            exit 1
+          fi
+
+      - name: Publish Deployment Summary
+        env:
+          WEB_IP: ${{ needs.infra.outputs.web_public_ip }}
+          DB_IP: ${{ needs.infra.outputs.db_private_ip }}
+        run: |
+          {
+            echo "## Full Deployment Succeeded"
+            echo ""
+            echo "- **Application URL:** http://${WEB_IP}"
+            echo "- **DB Health Check URL:** http://${WEB_IP}/api/checkdbhealth"
+            echo "- **Web Server Public IP:** \`${WEB_IP}\`"
+            echo "- **MongoDB Private IP:** \`${DB_IP}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup SSH Key
+        if: always()
+        run: rm -f ~/.ssh/ec2_key.pem ~/.ssh/config /tmp/inventory.ini

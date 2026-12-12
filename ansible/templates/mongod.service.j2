@@ -1,0 +1,17 @@
+[Unit]
+Description=MongoDB Database Server
+Documentation=https://docs.mongodb.org/manual
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ mongo_user }}
+Group={{ mongo_user }}
+ExecStart={{ mongo_install_dir }}/bin/mongod --config /etc/mongod.conf
+Restart=always
+RestartSec=5
+LimitNOFILE=64000
+LimitNPROC=64000
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+storage:
+  dbPath: {{ mongo_data_dir }}
+
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ mongo_log_dir }}/mongod.log
+
+net:
+  port: {{ mongo_port }}
+  bindIp: 0.0.0.0
+
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo

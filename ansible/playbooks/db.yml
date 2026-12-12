@@ -1,0 +1,130 @@
+---
+- name: Deploy and configure MongoDB on private DB server
+  hosts: db
+  become: true
+
+  vars:
+    mongo_tarball_distro: >-
+      {{
+        'ubuntu2404' if (ansible_distribution == 'Ubuntu' and ansible_distribution_major_version == '24')
+        else 'ubuntu2204' if (ansible_distribution == 'Ubuntu' and ansible_distribution_major_version == '22')
+        else 'rhel93'
+      }}
+    mongo_tarball_name: "mongodb-linux-x86_64-{{ mongo_tarball_distro }}-{{ mongo_version }}.tgz"
+    mongo_tarball_url: "https://fastdl.mongodb.org/linux/{{ mongo_tarball_name }}"
+    mongo_local_archive: "/tmp/{{ mongo_tarball_name }}"
+
+  tasks:
+    - name: Check if mongod is already installed
+      ansible.builtin.stat:
+        path: "{{ mongo_install_dir }}/bin/mongod"
+      register: mongod_binary
+
+    # db-server lives in a private subnet with no internet access, so fetch on control node first
+    - name: Download MongoDB archive on control node
+      ansible.builtin.get_url:
+        url: "{{ mongo_tarball_url }}"
+        dest: "{{ mongo_local_archive }}"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      when: not mongod_binary.stat.exists
+
+    - name: Ensure mongodb group exists
+      ansible.builtin.group:
+        name: "{{ mongo_user }}"
+        system: true
+        state: present
+
+    - name: Ensure mongodb user exists
+      ansible.builtin.user:
+        name: "{{ mongo_user }}"
+        group: "{{ mongo_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        state: present
+
+    - name: Create MongoDB install, data, and log directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "0755"
+      loop:
+        - { path: "{{ mongo_install_dir }}", owner: "root", group: "root" }
+        - { path: "{{ mongo_data_dir }}", owner: "{{ mongo_user }}", group: "{{ mongo_user }}" }
+        - { path: "{{ mongo_log_dir }}", owner: "{{ mongo_user }}", group: "{{ mongo_user }}" }
+
+    - name: Copy and extract MongoDB archive to private DB server
+      ansible.builtin.unarchive:
+        src: "{{ mongo_local_archive }}"
+        dest: "{{ mongo_install_dir }}"
+        remote_src: false
+        extra_opts:
+          - "--strip-components=1"
+        creates: "{{ mongo_install_dir }}/bin/mongod"
+      when: not mongod_binary.stat.exists
+
+    - name: Symlink mongod into /usr/local/bin
+      ansible.builtin.file:
+        src: "{{ mongo_install_dir }}/bin/mongod"
+        dest: /usr/local/bin/mongod
+        state: link
+
+    - name: Deploy /etc/mongod.conf
+      ansible.builtin.template:
+        src: ../templates/mongod.conf.j2
+        dest: /etc/mongod.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart mongod
+
+    - name: Deploy mongod systemd service
+      ansible.builtin.template:
+        src: ../templates/mongod.service.j2
+        dest: /etc/systemd/system/mongod.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart mongod
+
+    - name: Flush handlers before verifying MongoDB
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure mongod is enabled and running
+      ansible.builtin.systemd:
+        name: mongod
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for MongoDB to listen on port {{ mongo_port }}
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ mongo_port }}"
+        timeout: 30
+
+    - name: Build MongoDB connection string fact
+      ansible.builtin.set_fact:
+        db_private_ip: "{{ ansible_default_ipv4.address | default(ansible_host) }}"
+        mongo_uri: "mongodb://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ mongo_port }}/{{ mongo_db_name }}"
+
+    - name: Display MongoDB connection string
+      ansible.builtin.debug:
+        msg: "MongoDB connection string ready: {{ mongo_uri }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart mongod
+      ansible.builtin.systemd:
+        name: mongod
+        state: restarted
