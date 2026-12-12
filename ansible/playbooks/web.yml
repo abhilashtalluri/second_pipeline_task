@@ -3,6 +3,9 @@
   hosts: web
   become: true
 
+  vars_files:
+    - ../group_vars/all.yml
+
   vars:
     db_host_name: "{{ groups['db'][0] }}"
     effective_mongo_uri: >-
@@ -34,6 +37,12 @@
           - effective_mongo_uri is match('^mongodb(\+srv)?://')
         fail_msg: "MONGO_URI could not be resolved from db host or variable."
 
+    - name: Wait for cloud-init to finish initial boot setup
+      ansible.builtin.command: cloud-init status --wait
+      register: cloud_init_wait
+      failed_when: false
+      changed_when: false
+
     - name: Install base packages and Nginx (Debian/Ubuntu)
       ansible.builtin.apt:
         name:
@@ -44,6 +53,7 @@
           - nginx
         state: present
         update_cache: true
+        lock_timeout: 300
       when: ansible_os_family == "Debian"
 
     - name: Check installed Node.js version
@@ -66,6 +76,7 @@
         name: nodejs
         state: present
         update_cache: true
+        lock_timeout: 300
       when: ansible_os_family == "Debian"
 
     - name: Install base packages and Nginx (RedHat/Amazon Linux)

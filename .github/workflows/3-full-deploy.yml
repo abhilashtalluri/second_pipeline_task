@@ -95,19 +95,33 @@ jobs:
           EOF
           chmod 600 ~/.ssh/config
 
-      - name: Wait for Web Server SSH to be Ready
+      - name: Wait for Web & DB Servers SSH to be Ready
         env:
           WEB_IP: ${{ needs.infra.outputs.web_public_ip }}
+          DB_IP: ${{ needs.infra.outputs.db_private_ip }}
           SSH_USER: ${{ inputs.ssh_user }}
         run: |
-          echo "Waiting for SSH on ${SSH_USER}@${WEB_IP}:22..."
+          echo "Waiting for SSH on web server (${SSH_USER}@${WEB_IP}:22)..."
           for i in $(seq 1 30); do
             if ssh -o BatchMode=yes -o ConnectTimeout=5 "${SSH_USER}@${WEB_IP}" true 2>/dev/null; then
-              echo "SSH is ready."
+              echo "Web server SSH is ready."
               break
             fi
             if [ "$i" -eq 30 ]; then
-              echo "Timed out waiting for SSH on ${WEB_IP}:22"
+              echo "Timed out waiting for web server SSH on ${WEB_IP}:22"
+              exit 1
+            fi
+            sleep 10
+          done
+
+          echo "Waiting for SSH on DB server (${SSH_USER}@${DB_IP}:22 via ProxyJump)..."
+          for i in $(seq 1 30); do
+            if ssh -J "${SSH_USER}@${WEB_IP}" -o BatchMode=yes -o ConnectTimeout=5 "${SSH_USER}@${DB_IP}" true 2>/dev/null; then
+              echo "DB server SSH is ready."
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Timed out waiting for DB server SSH on ${DB_IP}:22"
               exit 1
             fi
             sleep 10

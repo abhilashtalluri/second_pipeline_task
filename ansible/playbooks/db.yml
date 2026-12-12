@@ -3,6 +3,9 @@
   hosts: db
   become: true
 
+  vars_files:
+    - ../group_vars/all.yml
+
   vars:
     mongo_tarball_distro: >-
       {{
